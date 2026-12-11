@@ -29,8 +29,25 @@ configurePlotlyCanvas()
 
 let ArduPilot_GitHub_tags
 let octokitRequest_ratelimit_reset
+// The one package that comes from a CDN: the GitHub API only works online, so there is no local copy. It is loaded on
+// first use, with a time limit, and a failure (offline) is reported by the check itself. Not loaded in the Android app.
+let octokit_loading
+function load_octokit() {
+    if (!octokit_loading) {
+        const limit = new Promise((resolve) => setTimeout(resolve, 8000))
+        const load = import('https://esm.sh/@octokit/request')
+            .then((mod) => { octokitRequest = mod.request })
+            .catch((error) => console.log(error))
+        octokit_loading = Promise.race([load, limit])
+    }
+    return octokit_loading
+}
+
 async function check_release(hash, paragraph) {
-    return
+    paragraph.appendChild(document.createElement("br"))
+    if (!window.AndroidBridge) {
+        await load_octokit()
+    }
 
     if (octokitRequest == null) {
         paragraph.appendChild(document.createTextNode("Version check failed, offline (" + hash + ")"))
@@ -330,10 +347,10 @@ function show_watchdog(log) {
             case 4:
                 fault_name = "MemManage"
                 break
-            case 4:
+            case 5:
                 fault_name = "BusFault"
                 break
-            case 4:
+            case 6:
                 fault_name = "UsageFault"
                 break
         }
@@ -794,13 +811,13 @@ function get_ins_param_names(index) {
     const tcal_prefix = prefix + "_TCAL" + full_num + "_"
     let tcal = { enabled: tcal_prefix + "ENABLE",
                  t_min: tcal_prefix + "TMIN",
-                 t_max: tcal_prefix + "TMAN",
+                 t_max: tcal_prefix + "TMAX",
                  accel: [ get_param_name_vector3(tcal_prefix + "ACC1_"), 
                           get_param_name_vector3(tcal_prefix + "ACC2_"),
                           get_param_name_vector3(tcal_prefix + "ACC3_")],
-                 gyro: [ get_param_name_vector3(tcal_prefix + "ACC1_"), 
-                         get_param_name_vector3(tcal_prefix + "ACC2_"),
-                         get_param_name_vector3(tcal_prefix + "ACC3_")],
+                 gyro: [ get_param_name_vector3(tcal_prefix + "GYR1_"), 
+                         get_param_name_vector3(tcal_prefix + "GYR2_"),
+                         get_param_name_vector3(tcal_prefix + "GYR3_")],
                 }
 
     return { gyro: gyro, accel: accel, tcal: tcal,
@@ -825,7 +842,7 @@ function load_ins(log) {
         }
 
         const accel_offsets = get_param_array(params, names.accel.offset)
-        const accel_scale = get_param_array(params, names.accel.offset)
+        const accel_scale = get_param_array(params, names.accel.scale)
         const gyro_offsets = get_param_array(params, names.gyro.offset)
 
         let accel_temp_cal = false
@@ -907,12 +924,12 @@ function load_ins(log) {
 
         if ("acc_all_healthy" in params) {
             fieldset.appendChild(document.createElement("br"))
-            fieldset.appendChild(document.createTextNode("Accel health: " + (params.gyro_all_healthy ? "\u2705" : "\u274C")))
+            fieldset.appendChild(document.createTextNode("Accel health: " + (params.acc_all_healthy ? "\u2705" : "\u274C")))
         }
 
-        if ("acc_all_healthy" in params) {
+        if ("gyro_all_healthy" in params) {
             fieldset.appendChild(document.createElement("br"))
-            fieldset.appendChild(document.createTextNode("Gyro health: " + (params.acc_all_healthy ? "\u2705" : "\u274C")))
+            fieldset.appendChild(document.createTextNode("Gyro health: " + (params.gyro_all_healthy ? "\u2705" : "\u274C")))
         }
 
         return fieldset
@@ -1628,6 +1645,20 @@ function show_param_changes(param_changes) {
     para.previousElementSibling.hidden = false
 }
 
+// Return the params from the list that match the minimal param names, a name ending in "*" matches any param with that prefix
+function match_minimal_params(names, param_names) {
+    let ret = []
+    for (const name of names) {
+        if (name.endsWith("*")) {
+            const prefix = name.slice(0, -1)
+            ret.push(...param_names.filter((param) => param.startsWith(prefix)))
+        } else if (param_names.includes(name)) {
+            ret.push(name)
+        }
+    }
+    return ret
+}
+
 function update_minimal_config() {
 
     if (Object.keys(params).length == 0) {
@@ -1644,9 +1675,8 @@ function update_minimal_config() {
         const input_params = input.getAttribute("data-params").split(',')
 
         let present_params = []
-        for (const param of input_params) {
-            if ((param in params) &&
-                !(changed && (param in defaults) && (params[param] == defaults[param]))) {
+        for (const param of match_minimal_params(input_params, Object.keys(params))) {
+            if (!(changed && (param in defaults) && (params[param] == defaults[param]))) {
                 present_params.push(param)
             }
         }
@@ -1694,6 +1724,198 @@ function load_params(log) {
 
 }
 
+// Build types, key is the folder of the param metadata for that vehicle, name is for display
+const vehicle_build_types = {
+    1:  { key: "Rover", name: "Rover" },
+    2:  { key: "Copter", name: "Copter" },
+    3:  { key: "Plane", name: "Plane" },
+    4:  { key: "AntennaTracker", name: "Antenna Tracker" },
+    7:  { key: "Sub", name: "Sub" },
+    12: { key: "Blimp", name: "Blimp" },
+    13: { key: "Copter", name: "Helicopter" },
+}
+
+// Param metadata for each vehicle, loaded from <key>/params.json
+let param_metadata = {}
+
+// Get the name of a param value from the vehicle param metadata, or the value if no name is found
+function get_param_value_name(vehicle_key, name, value) {
+    const metadata = param_metadata[vehicle_key]
+    if (metadata != null) {
+        for (const group of Object.values(metadata)) {
+            if ((name in group) && ("Values" in group[name]) && (value in group[name].Values)) {
+                return group[name].Values[value]
+            }
+        }
+    }
+    return value.toString()
+}
+
+// Show vehicle and frame type
+function show_vehicle(build_type) {
+    if (!(build_type in vehicle_build_types)) {
+        return
+    }
+    const vehicle = vehicle_build_types[build_type]
+
+    let section = document.getElementById("VEHICLE")
+    section.hidden = false
+    section.previousElementSibling.hidden = false
+
+    let name = vehicle.name
+    let frame_params = []
+    switch (vehicle.key) {
+        case "Copter":
+        case "Rover":
+            frame_params = ["FRAME_CLASS", "FRAME_TYPE"]
+            if ((vehicle.key == "Copter") && [6, 11].includes(params.FRAME_CLASS)) {
+                // Single and dual helis don't use FRAME_TYPE
+                frame_params = ["FRAME_CLASS"]
+            }
+            break
+
+        case "Plane":
+            if (("Q_ENABLE" in params) && (params.Q_ENABLE > 0)) {
+                name = "QuadPlane"
+                if (("Q_TILT_ENABLE" in params) && (params.Q_TILT_ENABLE > 0)) {
+                    name += ", tilt-rotor"
+                }
+                if (("Q_TAILSIT_ENABLE" in params) && (params.Q_TAILSIT_ENABLE > 0)) {
+                    name += ", tailsitter"
+                }
+                frame_params = ["Q_FRAME_CLASS", "Q_FRAME_TYPE"]
+            }
+            break
+
+        case "Sub":
+            frame_params = ["FRAME_CONFIG"]
+            break
+    }
+
+    section.appendChild(document.createTextNode(name))
+    for (const param of frame_params) {
+        if (!(param in params)) {
+            continue
+        }
+        section.appendChild(document.createElement("br"))
+        section.appendChild(document.createTextNode(param + ": " + get_param_value_name(vehicle.key, param, params[param])))
+    }
+}
+
+// Show servo output functions
+function show_outputs(build_type) {
+
+    // Function names for this vehicle, all outputs have the same values as SERVO1_FUNCTION
+    // If the vehicle is unknown only the number is shown
+    // If the vehicle is known but its metadata did not load only the number is shown too
+    let vehicle_key = (build_type in vehicle_build_types) ? vehicle_build_types[build_type].key : null
+    if (param_metadata[vehicle_key] == null) {
+        vehicle_key = null
+    }
+
+    // DroneCAN drivers, check that the driver is assigned to a port and that it uses DroneCAN
+    let can_drivers = []
+    for (let driver = 1; driver <= 3; driver++) {
+        let assigned = false
+        for (let port = 1; port <= 3; port++) {
+            const name = "CAN_P" + port + "_DRIVER"
+            if ((name in params) && (params[name] == driver)) {
+                assigned = true
+            }
+        }
+        const prefix = "CAN_D" + driver + "_"
+        if (!assigned || !((prefix + "PROTOCOL") in params) || (params[prefix + "PROTOCOL"] != 1)) {
+            continue
+        }
+        can_drivers.push({
+            driver,
+            esc: params[prefix + "UC_ESC_BM"] || 0,
+            esc_offset: params[prefix + "UC_ESC_OF"] || 0,
+            servo: params[prefix + "UC_SRV_BM"] || 0,
+            himark: ((params[prefix + "UC_OPTION"] || 0) & (1 << 6)) != 0
+        })
+    }
+
+    // Outputs 17 to 32 are only used if enabled
+    const num_outputs = (("SERVO_32_ENABLE" in params) && (params.SERVO_32_ENABLE > 0)) ? 32 : 16
+
+    let outputs = []
+    for (let i = 1; i <= num_outputs; i++) {
+        const name = "SERVO" + i + "_FUNCTION"
+        if (!(name in params)) {
+            // Keep an empty row so the numbering is continuous
+            outputs.push({ output: i, func: "", can: "" })
+            continue
+        }
+        const value = params[name]
+        let func = value.toString()
+        if (vehicle_key != null) {
+            const value_name = get_param_value_name(vehicle_key, "SERVO1_FUNCTION", value)
+            func = ((value_name != func) ? value_name : "Unknown") + " (" + value + ")"
+        }
+
+        // GPIO outputs are never sent over CAN
+        // ESCs are sent starting from the ESC offset output, the ESC index is the output number less the offset,
+        // at most 20 are sent. Servos are sent with actuator ID equal to the output number, Himark servos
+        // (UC_OPTION bit 6) are sent as a zero based index and only cover the first 17 outputs.
+        let can = []
+        for (const driver of (value < 0) ? [] : can_drivers) {
+            const bit = 1 << (i - 1)
+            const esc_index = (i - 1) - driver.esc_offset
+            if ((driver.esc & bit) && (esc_index >= 0) && (esc_index < 20)) {
+                can.push("Driver " + driver.driver + " ESC index " + esc_index)
+            }
+            if ((driver.servo & bit) && !driver.himark) {
+                can.push("Driver " + driver.driver + " actuator ID " + i)
+            }
+            if ((driver.servo & bit) && driver.himark && (i <= 17)) {
+                can.push("Driver " + driver.driver + " Himark servo " + (i - 1))
+            }
+        }
+        outputs.push({ output: i, func, can: can.join(", ") })
+    }
+
+    if (!outputs.some((output) => output.func != "")) {
+        return
+    }
+
+    let section = document.getElementById("OUTPUTS")
+    section.hidden = false
+    section.previousElementSibling.hidden = false
+
+    const show_can = outputs.some((output) => output.can.length > 0)
+
+    let table = document.createElement("table")
+    table.style.borderCollapse = "collapse"
+    section.appendChild(table)
+
+    function add_cell(row, type, text) {
+        let cell = document.createElement(type)
+        cell.style.border = "1px solid #000"
+        cell.style.padding = "4px 8px"
+        cell.appendChild(document.createTextNode(text))
+        row.appendChild(cell)
+    }
+
+    let header = document.createElement("tr")
+    table.appendChild(header)
+    add_cell(header, "th", "Servo number")
+    add_cell(header, "th", "Function")
+    if (show_can) {
+        add_cell(header, "th", "DroneCAN")
+    }
+
+    for (const output of outputs) {
+        let row = document.createElement("tr")
+        table.appendChild(row)
+        add_cell(row, "td", output.output)
+        add_cell(row, "td", output.func)
+        if (show_can) {
+            add_cell(row, "td", output.can)
+        }
+    }
+}
+
 function load_param_file(text) {
     var lines = text.split('\n')
     params = {}
@@ -1708,6 +1930,9 @@ function load_param_file(text) {
     }
 
     load_params()
+
+    // Vehicle type is unknown from a param file
+    show_outputs(null)
 
 }
 
@@ -2628,6 +2853,9 @@ async function load_log(log_file) {
         }
     }
 
+    show_vehicle(version.build_type)
+    show_outputs(version.build_type)
+
     // Look for watchdog
     show_watchdog(log)
 
@@ -3145,6 +3373,7 @@ function reset() {
     setup_section(document.getElementById("warnings"))
     setup_section(document.getElementById("VER"))
     setup_section(document.getElementById("FC"))
+    setup_section(document.getElementById("VEHICLE"))
     setup_section(document.getElementById("WDOG"))
     setup_section(document.getElementById("InternalError"))
     setup_section(document.getElementById("IOMCU"))
@@ -3153,6 +3382,7 @@ function reset() {
     setup_section(document.getElementById("BARO"))
     setup_section(document.getElementById("ARSPD"))
     setup_section(document.getElementById("DroneCAN"))
+    setup_section(document.getElementById("OUTPUTS"))
     setup_section(document.getElementById("WAYPOINTS"))
     setup_section(document.getElementById("FILES"))
     setup_section(document.getElementById("GPS"))
@@ -3311,6 +3541,15 @@ function reset() {
         const SR_names = get_stream_rates(`SR${i}_`)
         const MAV_names = get_stream_rates(`MAV${i+1}_`)
         setup_minimal_param("param_stream_" + i, SR_names.concat(MAV_names))
+    }
+
+    // OSD, there are many params so match by prefix
+    setup_minimal_param("param_osd_general", ["OSD_*"])
+    for (let i = 1; i <= 4; i++) {
+        setup_minimal_param("param_osd_screen_" + i, ["OSD" + i + "_*"])
+    }
+    for (let i = 1; i <= 2; i++) {
+        setup_minimal_param("param_osd_param_screen_" + i, ["OSD" + (i + 4) + "_*"])
     }
 
 
@@ -3634,6 +3873,7 @@ async function initial_load() {
         }
     }
 
+    // The parameter metadata (value names of the vehicle's params) is not bundled: the numeric values are shown
     return new Promise((resolve) => {
         Promise.resolve(window.HW_BOARD_TYPES || "").then((data) => {
             load_board_types(data)
@@ -3711,7 +3951,7 @@ function save_minimal_parameters() {
     let inputs = document.forms["params"].getElementsByTagName("input");
     for (let input of inputs) {
         if (input.checked == false) {
-            skip_params.push(...input.getAttribute("data-params").split(','))
+            skip_params.push(...match_minimal_params(input.getAttribute("data-params").split(','), Object.keys(params)))
         }
     }
 
@@ -3729,7 +3969,6 @@ function save_minimal_parameters() {
     save_text(get_param_download_text(minimal), "_minimal.param")
 
 }
-
 
 
 function wire(root) {
